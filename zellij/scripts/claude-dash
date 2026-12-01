@@ -1,0 +1,401 @@
+#!/usr/bin/env bash
+# claude-dash — the two side panes of the Claude Code workspace
+# (zellij/layouts/claude.kdl, opened with the `cz` fish function):
+#
+#   claude-dash agents   top-left:    this tab's sub-agents, then every other
+#                                     Claude session on this machine
+#   claude-dash shells   bottom-left: shell commands this tab's Claude is running
+#                                     or ran in the background, with live output
+#   claude-dash chat     right:       Claude itself; exiting it closes the tab
+#
+# Each pane follows the Claude running in its OWN tab — the interactive
+# `claude` process whose environment carries this Zellij session and a pane of
+# this tab — so any number of workspaces never mix up their data, and
+# restarting Claude in the chat pane is picked up on the next refresh.
+#
+# The other subcommands are fzf callbacks. Needs fzf with every() and
+# --id-nth (0.74 works), jq, lsof.
+
+set -uo pipefail
+
+self=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")
+here=${ZELLIJ_SESSION_NAME:-}
+me=${ZELLIJ_PANE_ID:-}
+state="${TMPDIR:-/tmp}/claude-dash"
+mkdir -p "$state"
+
+c() { printf '\033[%sm' "$1"; }
+R=$(c 0) DIM=$(c 90) YEL=$(c 33) RED=$(c 31) GRN=$(c 32) MAG=$(c 35) CYN=$(c 36) BLD=$(c 1)
+
+# fzf rows are TAB-separated: kind, key (tracked across refreshes), display,
+# then fields only the callbacks see.
+row() { local IFS=$'\t'; printf '%s\n' "$*"; }
+
+ago() {
+  local s=$1
+  if   [ "$s" -ge 86400 ]; then echo "$((s / 86400))d"
+  elif [ "$s" -ge 3600 ];  then echo "$((s / 3600))h"
+  elif [ "$s" -ge 60 ];    then echo "$((s / 60))m"
+  else echo "${s}s"; fi
+}
+
+# Tab id of terminal pane $1 in this session.
+tab_of() {
+  zellij action list-panes -a -j 2>/dev/null |
+    jq -r --argjson p "$1" '.[] | select((.is_plugin | not) and .id == $p) | .tab_id'
+}
+
+# Closes this pane's tab — the whole workspace. Closing a session's last tab
+# ends the session, and the terminal gets its shell back.
+close_tab() {
+  local tab
+  tab=$(tab_of "$me")
+  [ -n "$tab" ] && zellij action close-tab-by-id "$tab"
+}
+
+# "pid<TAB>sessionId" of the Claude chat in this pane's tab, if any.
+resolve() {
+  [ -n "$here" ] && [ -n "$me" ] || return 1
+  local panes pid started sid env pane best="" best_t=0
+  panes=" $(zellij action list-panes -a -j 2>/dev/null | jq -r --argjson me "$me" '
+    map(select(.is_plugin | not)) as $t
+    | ($t[] | select(.id == $me) | .tab_id) as $tab
+    | [$t[] | select(.tab_id == $tab and .id != $me) | .id] | join(" ")') "
+  while IFS=$'\t' read -r pid started sid; do
+    env=" $(ps -E -ww -p "$pid" -o command= 2>/dev/null) " || continue
+    case "$env" in *" ZELLIJ_SESSION_NAME=$here "*) ;; *) continue ;; esac
+    pane=${env##* ZELLIJ_PANE_ID=}; pane=${pane%% *}
+    case "$panes" in *" $pane "*) ;; *) continue ;; esac
+    [ "$started" -gt "$best_t" ] && best_t=$started best="$pid	$sid"
+  done < <(jq -r 'select(.kind == "interactive") | [.pid, .startedAt, .sessionId] | @tsv' \
+             "$HOME"/.claude/sessions/*.json 2>/dev/null)
+  [ -n "$best" ] && printf '%s\n' "$best"
+}
+
+# Sets $tasks (live output files), $log (transcript) and $subs (sub-agent
+# transcripts) for session id $1.
+paths() {
+  tasks=$(printf '%s\n' /tmp/claude-"$(id -u)"/*/"$1"/tasks | head -1)
+  log=$(printf '%s\n' "$HOME"/.claude/projects/*/"$1".jsonl | head -1)
+  subs=${log%.jsonl}/subagents
+}
+
+# "<task id>\t<completed|failed|killed>\t<exit code>" per finished background
+# task (shells and agents), from the notifications in the transcript.
+notes() {
+  grep -h -F '<task-notification>' "$log" 2>/dev/null | perl -ne '
+    for (split /<task-notification>/) {
+      next unless /<task-id>([^<]+)</; my $id = $1;
+      my ($st) = /<status>([^<]+)</; my ($code) = /exit code (-?\d+)/;
+      print join("\t", $id, $st // "", $code // ""), "\n";
+    }'
+}
+
+# "<task id>\t<description>\t<command>" per background Bash call.
+bg_labels() {
+  grep -h -F -e '"run_in_background":true' -e '"backgroundTaskId"' \
+    "$log" "$subs"/*.jsonl 2>/dev/null | jq -rRs '
+    [split("\n")[] | fromjson?] as $l
+    | ([$l[] | .message.content[]? | objects
+        | select(.type == "tool_use" and .input.run_in_background == true)
+        | {key: .id, value: .input}] | from_entries) as $use
+    | $l[] | (.toolUseResult | objects | .backgroundTaskId // empty) as $id
+    | ($use[.message.content[0].tool_use_id? // ""] // {}) as $in
+    | [$id, ($in.description // ""), ($in.command // "" | gsub("[\t\n]+"; " "))] | @tsv'
+}
+
+# Last row of TSV file $1 whose first field is $2, with fields joined by \037:
+# bash collapses empty fields when IFS is a tab, so split lookups on \037.
+lookup() { awk -F'\t' -v id="$2" '$1 == id { v = $0 } END { gsub(/\t/, "\037", v); print v }' "$1"; }
+
+# Transcript line (JSON) -> one readable line. Used for previews and full views.
+RENDER=$(cat <<'JQ'
+def c(n): "\u001b[" + n + "m";
+def one(n): tostring | gsub("\\s+"; " ") | if length > n then .[0:n] + "…" else . end;
+def clock: (.timestamp // "") | sub("\\.[0-9]+Z$"; "Z") | (try (fromdate | strflocaltime("%H:%M ")) catch "");
+fromjson? | select((.type == "assistant" or .type == "user") and .isMeta != true)
+| .type as $who | clock as $t
+| (.message.content | if type == "string" then [{type: "text", text: .}] else . end)[]
+| if .type == "text" then
+    if $who == "user" then
+      select(.text | startswith("<") | not)
+      | c("90") + $t + c("1;36") + "▶ " + c("0") + (.text | one(300))
+    else c("90") + $t + c("0") + (.text | one(600)) end
+  elif .type == "tool_use" then
+    c("90") + $t + c("33") + .name + c("0") + " "
+      + (.input | if .command then "$ " + .command
+                  else .file_path // .description // .pattern // .url // .query // .prompt // "" end
+         | one(200))
+  elif .type == "tool_result" and .is_error == true then
+    c("31") + "      ✗ " + (.content | if type == "array" then map(.text? // "") | join(" ") else . end
+                           | one(200)) + c("0")
+  else empty end
+JQ
+)
+render() { jq --unbuffered -rR "$RENDER"; }
+
+# ───────────────────────────── agents pane ─────────────────────────────
+
+list_agents() {
+  local now pid="" sid f m id type desc born mod st code g age info
+  now=$(date +%s)
+  info=$(resolve) || info=""
+  if [ -n "$info" ]; then
+    IFS=$'\t' read -r pid sid <<<"$info"
+    paths "$sid"
+    row hdr - "${DIM}sub-agents of this chat${R}"
+    notes >"$state/notes-$sid"
+    for m in "$subs"/agent-*.meta.json; do
+      [ -f "$m" ] || continue
+      f=${m%.meta.json}.jsonl; id=${m##*/agent-}; id=${id%.meta.json}
+      [ -f "$f" ] || continue
+      read -r born mod <<<"$(stat -f '%B %m' "$f")"
+      IFS=$'\t' read -r type desc <<<"$(jq -r '[.agentType // "agent", .description // ""] | @tsv' "$m")"
+      IFS=$'\037' read -r _ st code <<<"$(lookup "$state/notes-$sid" "$id")"
+      if [ -z "$st" ]; then
+        case "$(tail -n 1 "$f")" in
+          *'"stop_reason":"end_turn"'*) st=completed ;;
+          *'[Request interrupted'*)     st=killed ;;
+          *) [ $((now - mod)) -gt 1800 ] && st=stale ;;
+        esac
+      fi
+      case "$st" in
+        "")        g="${YEL}●"; age=$(ago $((now - born))) ;;
+        completed) g="${GRN}✓"; age=$(ago $((now - mod))) ;;
+        failed)    g="${RED}✗"; age=$(ago $((now - mod))) ;;
+        *)         g="${DIM}⊘"; age=$(ago $((now - mod))) ;;
+      esac
+      printf '%s\t' "$born"
+      row sub "$id" "$g$R ${DIM}$(printf '%3s' "$age")$R ${MAG}$type$R $desc" "$f" "$m"
+    done | sort -rn | head -20 | cut -f2-
+  else
+    row hdr - "${DIM}waiting for claude in this tab…${R}"
+  fi
+
+  row sep "-sep-" "${DIM}── other claude sessions ──${R}"
+  local tabs  # "<pane id>\t<tab name>" for sessions living in this Zellij session
+  tabs=$(zellij action list-panes -a -j 2>/dev/null |
+         jq -r '.[] | select(.is_plugin | not) | [.id, .tab_name] | @tsv')
+  claude agents --json 2>/dev/null | jq -r --arg me "$pid" '
+    .[] | select((.pid // "" | tostring) != $me) | select(.kind == "interactive" or .pid != null)
+    | [(.pid // "" | tostring), .kind, .sessionId, (.state // .status // "?"),
+       (.name // .id // "?"), (.cwd | split("/") | last), (.startedAt / 1000 | floor)] | @tsv' |
+  while IFS=$'\t' read -r spid kind ssid status name dir started; do
+    where="bg"
+    if [ "$kind" = interactive ]; then
+      env=" $(ps -E -ww -p "$spid" -o command= 2>/dev/null) "
+      case "$env" in
+        *" ZELLIJ_SESSION_NAME=$here "*)
+          pane=${env##* ZELLIJ_PANE_ID=}; pane=${pane%% *}
+          where="tab:$(awk -F'\t' -v p="$pane" '$1 == p { print $2 }' <<<"$tabs")"; [ "$where" = tab: ] && where="tab:?" ;;
+        *" ZELLIJ_SESSION_NAME="*)
+          where=${env##* ZELLIJ_SESSION_NAME=}; where=${where%% *} ;;
+        *) where=terminal ;;
+      esac
+    fi
+    case "$status" in
+      busy|running|working) g="${YEL}●" ;;
+      blocked|waiting*|needs*) g="${BLD}${RED}●" ;;
+      *) g="${DIM}○" ;;
+    esac
+    row sess "$ssid" "$g$R ${DIM}$(printf '%3s' "$(ago $((now - started)))")$R $name ${CYN}$status$R ${MAG}$where$R ${DIM}$dir$R" \
+        "$spid" "$kind"
+  done
+}
+
+preview_agent() {  # kind key f4 f5
+  case "$1" in
+    sub)
+      jq -r '"\u001b[35m" + (.agentType // "agent") + "\u001b[0m " + (.description // "")
+             + "  \u001b[90m" + (.model // "") + "\u001b[0m"' "$4"
+      tail -n 300 -F "$3" 2>/dev/null | render ;;
+    sess)
+      paths "$2"
+      [ -f "$log" ] || { echo "${DIM}no transcript yet${R}"; return; }
+      tail -n 300 -F "$log" 2>/dev/null | render ;;
+  esac
+}
+
+open_agent() {  # kind key f4 f5
+  local f
+  case "$1" in
+    sub)  f=$3 ;;
+    sess)
+      if [ "$4" = background ]; then
+        zellij run --floating --close-on-exit --name "claude agents" -- claude agents
+        return
+      fi
+      local env zs pane tab
+      env=" $(ps -E -ww -p "$3" -o command= 2>/dev/null) "
+      zs=${env##* ZELLIJ_SESSION_NAME=}; zs=${zs%% *}
+      pane=${env##* ZELLIJ_PANE_ID=}; pane=${pane%% *}
+      case "$env" in *" ZELLIJ_SESSION_NAME="*) ;; *) zs="" ;; esac
+      if [ -n "$zs" ] && [ "$zs" = "$here" ]; then
+        tab=$(tab_of "$pane")
+        [ -n "$tab" ] && zellij action go-to-tab-by-id "$tab"
+        zellij action focus-pane-id "terminal_$pane"
+        return
+      elif [ -n "$zs" ]; then
+        zellij action switch-session "$zs" --pane-id "terminal_$pane"
+        return
+      fi
+      paths "$2"; f=$log ;;   # outside Zellij: just show its transcript
+    *) return ;;
+  esac
+  zellij run --floating --close-on-exit --width 90% --height 85% -x 5% -y 5% \
+    --name "transcript · q quits, F follows" -- \
+    bash -c 'jq -rR "$1" <"$2" | less -R +G' _ "$RENDER" "$f"
+}
+
+ui_agents() {
+  fzf --ansi --no-input --no-sort --layout reverse --info hidden --no-scrollbar \
+    --track --id-nth 2 --delimiter '\t' --with-nth 3 --header-lines 1 \
+    --border rounded --border-label ' agents ' --border-label-pos 3 \
+    --preview "$self preview-agent {1} {2} {4} {5}" \
+    --preview-window 'down,50%,follow,wrap,border-top,<6(hidden)' \
+    --footer "${DIM}⏎ open/jump · Alt b sessions · ^c close · j/k move · ^d/^u scroll · p preview${R}" \
+    --color 'gutter:-1,bg+:#313244,pointer:#89b4fa,border:#45475a,label:#89b4fa' \
+    --pointer '▌' --gutter ' ' \
+    --bind "start,every(2):reload-sync($self list-agents)" \
+    --bind "enter:execute-silent($self open-agent {1} {2} {4} {5})" \
+    --bind 'j:down,k:up,g:first,G:last,p:toggle-preview' \
+    --bind 'ctrl-d:preview-half-page-down,ctrl-u:preview-half-page-up' \
+    --bind "ctrl-c:execute($self quit),q:execute($self quit)" \
+    --bind 'esc:ignore,ctrl-g:ignore,ctrl-q:ignore' \
+    </dev/null
+}
+
+# ───────────────────────────── shells pane ─────────────────────────────
+
+list_shells() {
+  local now info pid sid open f id born mod runpid desc cmd st code g age label run
+  now=$(date +%s)
+  info=$(resolve) || info=""
+  if [ -z "$info" ]; then row hdr - "${DIM}waiting for claude in this tab…${R}"; return; fi
+  IFS=$'\t' read -r pid sid <<<"$info"
+  paths "$sid"
+  row hdr - "${DIM}shell commands of this chat${R}"
+  [ -d "$tasks" ] || return 0
+
+  # "<id>\t<pid>" for every output file some process still writes to.
+  open=$(lsof -Fpn +d "$tasks" 2>/dev/null | awk '
+    /^p/ { p = substr($0, 2) }
+    /^n.*\.output$/ { sub(/.*\//, ""); sub(/\.output$/, ""); if (!($0 in s)) { s[$0] = p; print $0 "\t" p } }')
+  bg_labels >"$state/labels-$sid"
+  notes >"$state/notes-$sid"
+
+  for f in "$tasks"/*.output; do
+    [ -f "$f" ] && [ ! -L "$f" ] && printf '%s\t%s\n' "$(stat -f '%B %m' "$f")" "$f"
+  done | sort -rn | head -25 |
+  while IFS=$'\t' read -r times f; do
+    read -r born mod <<<"$times"
+    id=${f##*/}; id=${id%.output}
+    runpid=$(awk -F'\t' -v id="$id" '$1 == id { print $2 }' <<<"$open")
+    IFS=$'\037' read -r _ desc cmd <<<"$(lookup "$state/labels-$sid" "$id")"
+    label=$desc
+    if [ -n "$runpid" ]; then
+      if [ -z "$cmd" ]; then  # foreground command: read it off the process
+        cmd=$(ps -ww -o command= -p "$runpid" 2>/dev/null |
+              sed -n "s/.* eval '\(.*\)' < \/dev\/null.*/\1/p" | sed "s/'\"'\"'/'/g")
+        label="${DIM}fg$R $cmd"
+      fi
+      g="${YEL}●"; age=$(ago $((now - born))); run=1
+    else
+      IFS=$'\037' read -r _ st code <<<"$(lookup "$state/notes-$sid" "$id")"
+      case "$st:$code" in
+        completed:0|completed:) g="${GRN}✓" ;;
+        completed:*|failed:*)   g="${RED}✗${code:+ $code}" ;;
+        killed:*)               g="${DIM}⊘" ;;
+        *)                      g="${DIM}○" ;;
+      esac
+      age=$(ago $((now - mod))); run=0
+    fi
+    [ -n "$label" ] || label=${cmd:-${DIM}(no description)$R}
+    [ -n "$cmd" ] && printf '%s\n' "$cmd" >"$state/cmd-$id"
+    row shell "$id" "$g$R ${DIM}$(printf '%3s' "$age")$R $label" "$f" "$run"
+  done
+}
+
+preview_shell() {  # id file running
+  if [ -s "$state/cmd-$1" ]; then
+    printf '%s$%s %s\n' "$YEL" "$R" "$(cat "$state/cmd-$1")"
+    printf '%s%s%s\n' "$DIM" "$(printf '%*s' "${FZF_PREVIEW_COLUMNS:-40}" '' | tr ' ' '─')" "$R"
+  fi
+  if [ "$3" = 1 ]; then tail -n 500 -F "$2" 2>/dev/null; else tail -n 2000 "$2"; fi
+}
+
+open_shell() {  # id file running
+  local follow=+G; [ "$3" = 1 ] && follow=+F
+  zellij run --floating --close-on-exit --width 90% --height 85% -x 5% -y 5% \
+    --name "$(head -c 80 "$state/cmd-$1" 2>/dev/null | tr '\n' ' ') · q quits" -- \
+    less -R "$follow" "$2"
+}
+
+kill_shell() {  # id file running
+  [ "$3" = 1 ] || return 0
+  local pids
+  pids=$(lsof -t "$2" 2>/dev/null | tr '\n' ' ')
+  [ -n "$pids" ] || return 0
+  printf '\n  kill %s%s%s? [y/N] ' "$YEL" "$(head -c 120 "$state/cmd-$1" 2>/dev/null || echo "$1")" "$R"
+  read -r -n 1 ans </dev/tty
+  # shellcheck disable=SC2086
+  [ "$ans" = y ] && kill $pids 2>/dev/null
+}
+
+ui_shells() {
+  fzf --ansi --no-input --no-sort --layout reverse --info hidden --no-scrollbar \
+    --track --id-nth 2 --delimiter '\t' --with-nth 3 --header-lines 1 \
+    --border rounded --border-label ' shells ' --border-label-pos 3 \
+    --preview "$self preview-shell {2} {4} {5}" \
+    --preview-window 'down,70%,follow,wrap,border-top,<6(hidden)' \
+    --footer "${DIM}⏎ full output · ^x kill · ^c close · j/k move · ^d/^u scroll · p preview${R}" \
+    --color 'gutter:-1,bg+:#313244,pointer:#89b4fa,border:#45475a,label:#89b4fa' \
+    --pointer '▌' --gutter ' ' \
+    --bind "start,every(2):reload-sync($self list-shells)" \
+    --bind "enter:execute-silent($self open-shell {2} {4} {5})" \
+    --bind "ctrl-x:execute($self kill-shell {2} {4} {5})+reload-sync($self list-shells)" \
+    --bind 'j:down,k:up,g:first,G:last,p:toggle-preview' \
+    --bind 'ctrl-d:preview-half-page-down,ctrl-u:preview-half-page-up' \
+    --bind "ctrl-c:execute($self quit),q:execute($self quit)" \
+    --bind 'esc:ignore,ctrl-g:ignore,ctrl-q:ignore' \
+    </dev/null
+}
+
+# ────────────────────────────── chat, quit ─────────────────────────────
+
+# The chat pane. Leaving Claude closes the workspace; an unexpected exit waits
+# first so its error can be read.
+chat() {
+  claude "$@"
+  local code=$?
+  case "$code" in
+    0|130) ;;
+    *) printf '\n%sclaude exited with %s — press any key to close%s ' "$DIM" "$code" "$R"
+       read -r -n 1 </dev/tty ;;
+  esac
+  close_tab
+}
+
+# Ctrl-c / q in a side pane.
+quit() {
+  local ans
+  printf '\n  close this Claude workspace? [y/N] '
+  read -r -n 1 ans </dev/tty
+  [ "$ans" = y ] && close_tab
+}
+
+cmd=${1:-}; shift || true
+case "$cmd" in
+  agents)        ui_agents ;;
+  shells)        ui_shells ;;
+  chat)          chat "$@" ;;
+  quit)          quit ;;
+  list-agents)   list_agents ;;
+  list-shells)   list_shells ;;
+  preview-agent) preview_agent "$@" ;;
+  preview-shell) preview_shell "$@" ;;
+  open-agent)    open_agent "$@" ;;
+  open-shell)    open_shell "$@" ;;
+  kill-shell)    kill_shell "$@" ;;
+  *) echo "usage: claude-dash agents|shells|chat" >&2; exit 2 ;;
+esac

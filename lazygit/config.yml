@@ -103,5 +103,6 @@ customCommands:
     loadingText: "Creating merge request..."
     output: terminal
 git:
-  pagers:
-    - externalDiffCommand: difft --color=always --display=inline --syntax-highlight=on
+  diffRenderers:
+    - command: difft --color=always --display=inline --syntax-highlight=on
+      type: extDiff

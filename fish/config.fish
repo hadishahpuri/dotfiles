@@ -16,6 +16,39 @@ function check_directory_for_new_repository
   set -gx last_repository $current_repository
 end
 
+function cz --description 'Open a Claude Code workspace (agents | shells | chat)'
+    # cz <name> [dir] — name defaults to the directory's name.
+    # Outside Zellij: a new session of its own in this terminal, named <name>
+    # (<name>-2, -3… when that is taken), ending when Claude exits or the
+    # terminal closes — never attached to a workspace in another terminal.
+    # Inside Zellij: add the workspace as a new tab of the current session.
+    set -l dir (pwd)
+    if test (count $argv) -ge 2
+        set dir (realpath $argv[2]); or return 1
+    end
+    set -l name (basename $dir)
+    test (count $argv) -ge 1; and set name $argv[1]
+
+    if set -q ZELLIJ
+        # The layout's own tab name wins over --name, so rename afterwards.
+        set -l tab (zellij action new-tab --layout claude --cwd $dir)
+        and zellij action rename-tab-by-id $tab $name
+    else
+        set -l taken (zellij list-sessions --short 2>/dev/null)
+        set -l session $name
+        set -l n 2
+        while contains -- $session $taken
+            set session $name-$n
+            set n (math $n + 1)
+        end
+        # --layout with --session would add a tab to an EXISTING session.
+        # Closing the terminal quits the session instead of leaving it
+        # running detached; the chat itself stays resumable with /resume.
+        cd $dir; and zellij --session $session --new-session-with-layout claude \
+            options --on-force-close quit --session-serialization false
+    end
+end
+
 # source ~/env.fish
 
 # Editor

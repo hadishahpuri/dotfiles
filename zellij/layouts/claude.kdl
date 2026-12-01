@@ -1,0 +1,99 @@
+// Claude Code workspace: every Claude session, a click switching to it
+// (top-left; Tab: the chat's sub-agents), and Claude's shell
+// commands (bottom-left) beside the chat (right). The side panes are the
+// claude-dash plugin (~/Projects/claude-dash, installed into plugins/ with
+// `make install`); each follows the Claude running in its own tab.
+//
+// Open with `cz <name> [dir]` (fish): a new session outside Zellij, a new
+// tab inside it. Move between sections with Alt u / Alt n / Alt i, zoom the
+// focused one with Alt e, list sessions with Alt b (zellij/config.kdl).
+// Exiting Claude, or Ctrl-c in a side pane, closes the workspace.
+layout {
+    default_tab_template {
+        children
+        pane size=1 borderless=true {
+            plugin location="file:~/dotfiles/zellij/plugins/zjstatus.wasm" {
+                format_left   "{mode} #[fg=#89B4FA,bold]{session}"
+                format_center "{tabs}"
+                format_right  "{datetime}"
+                format_space  ""
+
+                border_enabled  "false"
+                border_char     "─"
+                border_format   "#[fg=#6C7086]{char}"
+                border_position "top"
+
+                hide_frame_for_single_pane "true"
+
+                mode_normal  "#[bg=blue] "
+                mode_tmux    "#[bg=#ffc387] "
+
+                tab_normal   "#[fg=#6C7086] {name} "
+                tab_active   "#[fg=#9399B2,bold,italic] {name} "
+
+                datetime        "#[fg=#6C7086,bold] {format} "
+                datetime_format "%A, %d %b %Y %H:%M"
+                datetime_timezone "America/Toronto"
+            }
+        }
+    }
+
+    tab name="claude" focus=true {
+        pane split_direction="vertical" {
+            pane split_direction="horizontal" size="35%" {
+                pane name="sessions" size="45%" {
+                    plugin location="file:~/.config/zellij/plugins/claude-dash.wasm" {
+                        mode "agents"
+                    }
+                }
+                pane name="shells" {
+                    plugin location="file:~/.config/zellij/plugins/claude-dash.wasm" {
+                        mode "shells"
+                    }
+                }
+            }
+            // When Claude exits (/exit, Ctrl-c twice) the plugin closes the
+            // workspace; an error exit stays up until this pane is closed.
+            pane name="claude" focus=true command="claude"
+        }
+    }
+
+    // Every floating pane gets the same spot, so the focused one covers
+    // the rest: the Alt b session manager hides the Alt ; terminal that
+    // Zellij shows along with it (zellij/config.kdl).
+    swap_floating_layout {
+        floating_panes max_panes=1 {
+            pane x="5%" y="5%" width="90%" height="85%"
+        }
+        floating_panes max_panes=2 {
+            pane x="5%" y="5%" width="90%" height="85%"
+            pane x="5%" y="5%" width="90%" height="85%"
+        }
+        floating_panes max_panes=3 {
+            pane x="5%" y="5%" width="90%" height="85%"
+            pane x="5%" y="5%" width="90%" height="85%"
+            pane x="5%" y="5%" width="90%" height="85%"
+        }
+        floating_panes max_panes=4 {
+            pane x="5%" y="5%" width="90%" height="85%"
+            pane x="5%" y="5%" width="90%" height="85%"
+            pane x="5%" y="5%" width="90%" height="85%"
+            pane x="5%" y="5%" width="90%" height="85%"
+        }
+        floating_panes max_panes=5 {
+            pane x="5%" y="5%" width="90%" height="85%"
+            pane x="5%" y="5%" width="90%" height="85%"
+            pane x="5%" y="5%" width="90%" height="85%"
+            pane x="5%" y="5%" width="90%" height="85%"
+            pane x="5%" y="5%" width="90%" height="85%"
+        }
+        floating_panes max_panes=6 {
+            pane x="5%" y="5%" width="90%" height="85%"
+            pane x="5%" y="5%" width="90%" height="85%"
+            pane x="5%" y="5%" width="90%" height="85%"
+            pane x="5%" y="5%" width="90%" height="85%"
+            pane x="5%" y="5%" width="90%" height="85%"
+            pane x="5%" y="5%" width="90%" height="85%"
+        }
+    }
+}

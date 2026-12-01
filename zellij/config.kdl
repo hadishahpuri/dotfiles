@@ -1,10 +1,27 @@
 keybinds clear-defaults=true {
-    shared_except "normal" {
+    shared_except "normal" "locked" {
         bind "Esc" { SwitchToMode "normal"; }
     }
 
-    shared_except "normal" "entersearch" {
+    shared_except "normal" "entersearch" "locked" {
         bind "Enter" { SwitchToMode "normal"; }
+    }
+
+    // Locked mode is only ever the session manager being open (Alt b):
+    // everything else is typed into it. Alt b / Esc close it — focusing it
+    // first, so a click elsewhere meanwhile can't close the wrong pane — and
+    // hide the floating panes it brought up; Enter picks a session.
+    locked {
+        bind "Alt b" "Esc" {
+            LaunchOrFocusPlugin "zellij:session-manager" {
+                floating true
+                move_to_focused_tab true
+            };
+            CloseFocus;
+            HideFloatingPanes;
+            SwitchToMode "normal";
+        }
+        bind "Enter" { Write 13; SwitchToMode "normal"; }
     }
 
     shared_except "locked" {
@@ -20,6 +37,31 @@ keybinds clear-defaults=true {
             };
             TogglePaneEmbedOrFloating;
         }        
+        bind "Alt c" {
+            Run "claude" "agents" {
+                close_on_exit true
+            };
+            TogglePaneEmbedOrFloating;
+        }
+        // Claude workspace (layouts/claude.kdl), laid out like the keys:
+        // u = top-left sessions, n = bottom-left shells, i = chat on the right.
+        // Chained moves reach the target from anywhere; plain geometric
+        // moves in any other tab.
+        bind "Alt u" { MoveFocus "Left"; MoveFocus "Up"; }
+        bind "Alt n" { MoveFocus "Left"; MoveFocus "Down"; }
+        bind "Alt i" { MoveFocus "Right"; }
+        bind "Alt e" { ToggleFocusFullscreen; }
+        // Session manager, floating like Alt ;. Zellij shows a tab's floating
+        // panes together, so a hidden Alt ; terminal comes up with it; the
+        // layouts give both the same spot, so the session manager covers it
+        // (layouts/*.kdl), and closing hides it again (see locked above).
+        bind "Alt b" {
+            LaunchOrFocusPlugin "zellij:session-manager" {
+                floating true
+                move_to_focused_tab true
+            };
+            SwitchToMode "locked";
+        }
         bind "Alt t" { NewTab; }
         bind "F9" { CloseTab; }
         bind "Alt h" { GoToPreviousTab; }
@@ -149,5 +191,9 @@ themes {
 theme "tokyo-night-dark"
 pane_frames false
 mouse_mode true
+// A click on an unfocused pane also reaches what runs in it, so one click
+// in the claude-dash sessions list switches sessions (else the first click
+// only focuses the list).
+mouse_click_through true
 scroll_buffer_size 100000
 default_layout "default"

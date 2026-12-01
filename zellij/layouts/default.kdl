@@ -28,13 +28,46 @@ layout {
 
                 datetime        "#[fg=#6C7086,bold] {format} "
                 datetime_format "%A, %d %b %Y %H:%M"
-                datetime_timezone "Europe/Berlin"
+                datetime_timezone "America/Toronto"
             }
         }
     }
 
-    swap_floating_layout{
-        floating_panes{
+    // Every floating pane gets the same spot, so the focused one covers
+    // the rest: the Alt b session manager hides the Alt ; terminal that
+    // Zellij shows along with it (zellij/config.kdl).
+    swap_floating_layout {
+        floating_panes max_panes=1 {
+            pane x="5%" y="5%" width="90%" height="85%"
+        }
+        floating_panes max_panes=2 {
+            pane x="5%" y="5%" width="90%" height="85%"
+            pane x="5%" y="5%" width="90%" height="85%"
+        }
+        floating_panes max_panes=3 {
+            pane x="5%" y="5%" width="90%" height="85%"
+            pane x="5%" y="5%" width="90%" height="85%"
+            pane x="5%" y="5%" width="90%" height="85%"
+        }
+        floating_panes max_panes=4 {
+            pane x="5%" y="5%" width="90%" height="85%"
+            pane x="5%" y="5%" width="90%" height="85%"
+            pane x="5%" y="5%" width="90%" height="85%"
+            pane x="5%" y="5%" width="90%" height="85%"
+        }
+        floating_panes max_panes=5 {
+            pane x="5%" y="5%" width="90%" height="85%"
+            pane x="5%" y="5%" width="90%" height="85%"
+            pane x="5%" y="5%" width="90%" height="85%"
+            pane x="5%" y="5%" width="90%" height="85%"
+            pane x="5%" y="5%" width="90%" height="85%"
+        }
+        floating_panes max_panes=6 {
+            pane x="5%" y="5%" width="90%" height="85%"
+            pane x="5%" y="5%" width="90%" height="85%"
+            pane x="5%" y="5%" width="90%" height="85%"
+            pane x="5%" y="5%" width="90%" height="85%"
+            pane x="5%" y="5%" width="90%" height="85%"
             pane x="5%" y="5%" width="90%" height="85%"
         }
     }
